@@ -6,6 +6,8 @@ which compiler versions it builds with.
 
 ## Unreleased
 
+- Dependencies moved to their new releases: apogee-package 0.1.4, apogee-lang 0.2.4, apogee-broadcast 0.2.4.
+
 ## 0.1.0 (2026-12-15)
 
 The first release: notifications move here from apogee-mail (0.3.3), with
