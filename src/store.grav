@@ -1,0 +1,466 @@
+// store.grav — the database channel's inbox: notifications kept per notifiable,
+// read or unread. In memory (one process, tests) or in a table through grav-db
+// (CreateNotificationsTable makes it).
+import "std"
+import { JobCodec } from "apogee-queue"
+import { Pool } from "grav-db"
+import { CacheStore } from "grav-cache"
+use cache.*
+
+namespace apogee {
+
+    // A notification as the database channel keeps it.
+    class StoredNotification {
+        public id: string
+        public type: string
+        public notifiable: string
+        public data: HashMap<string, any>
+        public createdAt: long
+        public readAt: long = 0
+        constructor(id: string, kind: string, notifiable: string, data: HashMap<string, any>, createdAt: long) { self.id = id; self.type = kind; self.notifiable = notifiable; self.data = data; self.createdAt = createdAt; }
+        fn isRead() -> bool { return self.readAt > 0; }
+        fn isUnread() -> bool { return self.readAt == 0; }
+    }
+
+    // Where the database channel keeps notifications.
+    interface NotificationStore {
+        fn store(n: StoredNotification)
+        fn find(id: string) -> StoredNotification?
+        // A notifiable's notifications, newest first (unread only, when asked).
+        fn forNotifiable(key: string, unreadOnly: bool = false) -> Array<StoredNotification>
+        // Its read ones, newest first.
+        fn readFor(key: string) -> Array<StoredNotification> {
+            let out = new Array<StoredNotification>();
+            for (n in self.forNotifiable(key)) { if (n.isRead()) { out.push(n); } }
+            return out;
+        }
+        fn markAsRead(id: string) -> bool
+        fn markAsUnread(id: string) -> bool
+        fn markAllAsRead(key: string) -> int
+        fn delete(id: string) -> bool
+        // Deletes all of a notifiable's notifications; how many.
+        fn deleteFor(key: string) -> int
+        fn unreadCount(key: string) -> int { return self.forNotifiable(key, true).size(); }
+        // Deletes read notifications older than `seconds` (unread ones too when asked); how many.
+        fn prune(seconds: long, unreadToo: bool = false) -> int
+    }
+
+    // In this process: each notifiable's list (oldest first, newest at the end)
+    // and an index by id, so sending, reading and marking cost the same however
+    // many notifiables there are. At most `limit` per notifiable (the oldest go
+    // first), so a long-running server does not grow without end.
+    class MemoryNotificationStore implements NotificationStore {
+        // At most this many per notifiable (0: no limit).
+        public limit: int = 200
+        private lists: HashMap<string, Array<StoredNotification>>
+        private byId: HashMap<string, StoredNotification>
+        private lock: Mutex
+        constructor(limit: int = 200) {
+            self.limit = limit;
+            self.lists = new HashMap<string, Array<StoredNotification>>();
+            self.byId = new HashMap<string, StoredNotification>();
+            self.lock = new Mutex();
+        }
+        fn store(n: StoredNotification) {
+            self.lock.lock();
+            let list = self.lists.getOr(n.notifiable, null);
+            if (list == null) {
+                list = new Array<StoredNotification>();
+                self.lists.put(n.notifiable, list);
+            }
+            else { n.notifiable = list[0].notifiable; }   // (one copy of the key per notifiable)
+            list.push(n);
+            self.byId.put(n.id, n);
+            // (trimmed in batches, so it costs O(1) a send: up to limit + slack are
+            // kept, the reads show the newest `limit`)
+            if (self.limit > 0 && list.size() > self.limit + self.slack()) {
+                let drop = list.size() - self.limit;
+                for (i in 0..drop) { self.byId.remove(list[i].id); }
+                self.lists.put(n.notifiable, list.slice(drop, list.size()));
+            }
+            self.lock.unlock();
+        }
+        private fn slack() -> int { return self.limit < 64 ? 16 : self.limit / 4; }
+        // The first of a list's notifications the reads show.
+        private fn firstShown(list: Array<StoredNotification>) -> int { return self.limit > 0 && list.size() > self.limit ? list.size() - self.limit : 0; }
+        fn find(id: string) -> StoredNotification? {
+            self.lock.lock();
+            let n = self.byId.getOr(id, null);
+            if (n != null && self.limit > 0) {
+                // (a notification past the limit, not yet trimmed, is gone already)
+                let list = self.lists.getOr(n.notifiable, null);
+                let pos = list.size() - 1;
+                let first = self.firstShown(list);
+                let seen = false;
+                while (pos >= first) { if (list[pos] == n) { seen = true; break; } pos -= 1; }
+                if (!seen) { n = null; }
+            }
+            self.lock.unlock();
+            return n;
+        }
+        fn forNotifiable(key: string, unreadOnly: bool = false) -> Array<StoredNotification> {
+            self.lock.lock();
+            let out = new Array<StoredNotification>();
+            let list = self.lists.getOr(key, null);
+            if (list != null) {
+                let i = list.size() - 1;
+                let first = self.firstShown(list);
+                while (i >= first) { let n = list[i]; if (!unreadOnly || !n.isRead()) { out.push(n); } i -= 1; }
+            }
+            self.lock.unlock();
+            return out;
+        }
+        fn unreadCount(key: string) -> int {
+            self.lock.lock();
+            let count = 0;
+            let list = self.lists.getOr(key, null);
+            if (list != null) { for (i in self.firstShown(list)..list.size()) { if (!list[i].isRead()) { count += 1; } } }
+            self.lock.unlock();
+            return count;
+        }
+        fn markAsRead(id: string) -> bool {
+            let n = self.find(id);
+            self.lock.lock();
+            let hit = n != null && !n.isRead();
+            if (hit) { n.readAt = Time.now(); }
+            self.lock.unlock();
+            return hit;
+        }
+        fn markAsUnread(id: string) -> bool {
+            let n = self.find(id);
+            self.lock.lock();
+            let hit = n != null && n.isRead();
+            if (hit) { n.readAt = 0; }
+            self.lock.unlock();
+            return hit;
+        }
+        fn markAllAsRead(key: string) -> int {
+            self.lock.lock();
+            let count = 0;
+            let list = self.lists.getOr(key, null);
+            if (list != null) {
+                let now = Time.now();
+                for (i in self.firstShown(list)..list.size()) { let n = list[i]; if (!n.isRead()) { n.readAt = now; count += 1; } }
+            }
+            self.lock.unlock();
+            return count;
+        }
+        fn delete(id: string) -> bool {
+            self.lock.lock();
+            let n = self.byId.getOr(id, null);
+            if (n != null) {
+                self.byId.remove(id);
+                let list = self.lists.getOr(n.notifiable, null);
+                if (list != null) {
+                    let kept = new Array<StoredNotification>();
+                    for (m in list) { if (m.id != id) { kept.push(m); } }
+                    if (kept.isEmpty()) { self.lists.remove(n.notifiable); } else { self.lists.put(n.notifiable, kept); }
+                }
+            }
+            self.lock.unlock();
+            return n != null;
+        }
+        fn deleteFor(key: string) -> int {
+            self.lock.lock();
+            let list = self.lists.getOr(key, null);
+            let count = 0;
+            if (list != null) {
+                for (n in list) { self.byId.remove(n.id); }
+                count = list.size();
+                self.lists.remove(key);
+            }
+            self.lock.unlock();
+            return count;
+        }
+        fn prune(seconds: long, unreadToo: bool = false) -> int {
+            self.lock.lock();
+            let cutoff = Time.now() - seconds;
+            let count = 0;
+            for (key in self.lists.keys()) {
+                let list = self.lists.getOr(key, null);
+                let kept = new Array<StoredNotification>();
+                for (n in list) {
+                    if (n.createdAt < cutoff && (unreadToo || n.isRead())) { self.byId.remove(n.id); count += 1; } else { kept.push(n); }
+                }
+                if (kept.isEmpty()) { self.lists.remove(key); } else if (kept.size() != list.size()) { self.lists.put(key, kept); }
+            }
+            self.lock.unlock();
+            return count;
+        }
+        // How many notifications it holds in all.
+        fn size() -> int {
+            self.lock.lock();
+            let n = 0;
+            for (list in self.lists.values()) { n += list.size() - self.firstShown(list); }
+            self.lock.unlock();
+            return n;
+        }
+    }
+
+    // A notifications table, through grav-db (data as JSON).
+    class DatabaseNotificationStore implements NotificationStore {
+        public table: string
+        private pool: Pool
+        constructor(pool: Pool, table: string = "notifications") { self.pool = pool; self.table = table; }
+        // Makes the table when it is missing (or run CreateNotificationsTable as a migration).
+        fn createTable() {
+            let c = self.pool.acquire();
+            try {
+                c.exec("CREATE TABLE IF NOT EXISTS " + self.table + " (id VARCHAR(64) PRIMARY KEY, type VARCHAR(255) NOT NULL, notifiable VARCHAR(255) NOT NULL, data TEXT NOT NULL, read_at BIGINT NULL, created_at BIGINT NOT NULL)");
+                if (c.driver() != "mysql") { c.exec("CREATE INDEX IF NOT EXISTS " + self.table + "_notifiable_index ON " + self.table + " (notifiable, created_at)"); }
+            } finally { self.pool.release(c); }
+        }
+        fn store(n: StoredNotification) {
+            let c = self.pool.acquire();
+            try { c.execute("INSERT INTO " + self.table + " (id, type, notifiable, data, read_at, created_at) VALUES (?, ?, ?, ?, NULL, ?)", [n.id, n.type, n.notifiable, JobCodec.plainJson(n.data), n.createdAt]); }
+            finally { self.pool.release(c); }
+        }
+        fn find(id: string) -> StoredNotification? {
+            let rows = self.select("SELECT * FROM " + self.table + " WHERE id = ?", [id as any]);
+            return rows.isEmpty() ? null : rows[0];
+        }
+        fn forNotifiable(key: string, unreadOnly: bool = false) -> Array<StoredNotification> {
+            return self.select("SELECT * FROM " + self.table + " WHERE notifiable = ?" + (unreadOnly ? " AND read_at IS NULL" : "") + " ORDER BY created_at DESC, id DESC", [key as any]);
+        }
+        fn readFor(key: string) -> Array<StoredNotification> {
+            return self.select("SELECT * FROM " + self.table + " WHERE notifiable = ? AND read_at IS NOT NULL ORDER BY created_at DESC, id DESC", [key as any]);
+        }
+        private fn select(sql: string, params: Array<any>) -> Array<StoredNotification> {
+            let out = new Array<StoredNotification>();
+            let c = self.pool.acquire();
+            try {
+                for (r in c.query(sql, params).toArray()) {
+                    let data = JobCodec.plain(Json.parse(r.getString("data")));
+                    let n = new StoredNotification(r.getString("id"), r.getString("type"), r.getString("notifiable"), data is HashMap<string, any> ? data as HashMap<string, any> : new HashMap<string, any>(), r.getInt("created_at"));
+                    if (!r.isNull("read_at")) { n.readAt = r.getInt("read_at"); }
+                    out.push(n);
+                }
+            } finally { self.pool.release(c); }
+            return out;
+        }
+        private fn run(sql: string, params: Array<any>) -> int {
+            let c = self.pool.acquire();
+            try { return c.execute(sql, params) as int; } finally { self.pool.release(c); }
+            return 0;
+        }
+        fn markAsRead(id: string) -> bool { return self.run("UPDATE " + self.table + " SET read_at = ? WHERE id = ? AND read_at IS NULL", [Time.now() as any, id]) > 0; }
+        fn markAsUnread(id: string) -> bool { return self.run("UPDATE " + self.table + " SET read_at = NULL WHERE id = ? AND read_at IS NOT NULL", [id as any]) > 0; }
+        fn markAllAsRead(key: string) -> int { return self.run("UPDATE " + self.table + " SET read_at = ? WHERE notifiable = ? AND read_at IS NULL", [Time.now() as any, key]); }
+        fn delete(id: string) -> bool { return self.run("DELETE FROM " + self.table + " WHERE id = ?", [id as any]) > 0; }
+        fn deleteFor(key: string) -> int { return self.run("DELETE FROM " + self.table + " WHERE notifiable = ?", [key as any]); }
+        fn prune(seconds: long, unreadToo: bool = false) -> int {
+            return self.run("DELETE FROM " + self.table + " WHERE created_at < ?" + (unreadToo ? "" : " AND read_at IS NOT NULL"), [(Time.now() - seconds) as any]);
+        }
+        fn unreadCount(key: string) -> int {
+            let c = self.pool.acquire();
+            try { return Integer.parseOr(str(c.queryValue("SELECT COUNT(*) FROM " + self.table + " WHERE notifiable = ? AND read_at IS NULL", [key])), 0) as int; } finally { self.pool.release(c); }
+            return 0;
+        }
+    }
+
+    // Notifications kept in a cache store (grav-cache: MemoryCacheStore in one
+    // process, RedisCacheStore shared by every worker, FileCacheStore): fast,
+    // and gone when the cache is flushed or the entries expire.
+    //   new CacheNotificationStore(new MemoryCacheStore())
+    //   new CacheNotificationStore(redisStore, "app:notifications:", 30 * 86400)
+    // Each notification is its own entry, numbered by an atomic per-notifiable
+    // counter, so storing one is a few cache writes with no lock and no list to
+    // rewrite; the newest `limit` are kept and the one that falls out is removed.
+    class CacheNotificationStore implements NotificationStore {
+        public cache: CacheStore
+        public prefix: string
+        // Seconds each notification is kept after its last change (0: until flushed).
+        public ttlSeconds: long
+        // At most this many per notifiable: the oldest go first (0: no limit).
+        public limit: int = 200
+        constructor(cache: CacheStore, prefix: string = "notifications:", ttlSeconds: long = 0) { self.cache = cache; self.prefix = prefix; self.ttlSeconds = ttlSeconds; }
+
+        // keys: seq:<key> the last number given, floor:<key> numbers at or below
+        // it are gone (deleteFor), i:<key>:<n> one notification, id:<id> "<key>\n<n>".
+        private fn seqKey(key: string) -> string { return self.prefix + "seq:" + key; }
+        private fn floorKey(key: string) -> string { return self.prefix + "floor:" + key; }
+        private fn itemKey(key: string, n: long) -> string { return self.prefix + "i:" + key + ":" + str(n); }
+        private fn idKey(id: string) -> string { return self.prefix + "id:" + id; }
+        private fn number(k: string) -> long { let v = self.cache.get(k); return v == null ? 0 : Integer.parseOr(v, 0); }
+        // The numbers a notifiable's notifications have now: (low, high].
+        private fn window(key: string) -> Array<long> {
+            let high = self.number(self.seqKey(key));
+            let low = self.number(self.floorKey(key));
+            if (self.limit > 0 && high - self.limit > low) { low = high - self.limit; }
+            return [low, high];
+        }
+
+        // An item: its read_at last, so marking read rewrites only the end.
+        private static fn encode(n: StoredNotification) -> string {
+            return "{\"id\":" + JobCodec.plainJson(n.id) + ",\"type\":" + JobCodec.plainJson(n.type) + ",\"created_at\":" + str(n.createdAt) +
+                   ",\"data\":" + JobCodec.plainJson(n.data) + ",\"read_at\":" + str(n.readAt) + "}";
+        }
+        private static fn decode(key: string, raw: string) -> StoredNotification? {
+            let j = Json.tryParse(raw);
+            if (j == null || !j.isObject()) { return null; }
+            let data = JobCodec.plain(j["data"]);
+            let n = new StoredNotification(j.getString("id", ""), j.getString("type", ""), key, data is HashMap<string, any> ? data as HashMap<string, any> : new HashMap<string, any>(), j.getInt("created_at", 0));
+            n.readAt = j.getInt("read_at", 0);
+            return n;
+        }
+        private static fn isUnreadRaw(raw: string) -> bool { return Str.endsWith(raw, ",\"read_at\":0}"); }
+        private static fn withReadAt(raw: string, at: long) -> string {
+            let cut = Str.lastIndexOf(raw, ",\"read_at\":");
+            return Str.slice(raw, 0, cut) + ",\"read_at\":" + str(at) + "}";
+        }
+        // The id an item was stored under (without parsing it all, when it can).
+        private static fn idOf(raw: string) -> string {
+            let head = "{\"id\":\"";
+            if (Str.startsWith(raw, head)) {
+                let end = Str.indexOf(raw, "\",", Str.length(head));
+                let id = end > 0 ? Str.slice(raw, Str.length(head), end) : "";
+                if (end > 0 && !Str.contains(id, "\\")) { return id; }
+            }
+            let j = Json.tryParse(raw);
+            return j == null || !j.isObject() ? "" : j.getString("id", "");
+        }
+        // [key, number] where an id is kept, or null.
+        private fn locate(id: string) -> Array<string>? {
+            let at = self.cache.get(self.idKey(id));
+            if (at == null) { return null; }
+            let nl = Str.lastIndexOf(at, "\n");
+            if (nl <= 0) { return null; }
+            let key = Str.slice(at, 0, nl);
+            let n = Integer.parseOr(Str.slice(at, nl + 1, Str.length(at)), 0);
+            let w = self.window(key);
+            if (n <= w[0] || n > w[1]) { return null; }
+            return [key, str(n)];
+        }
+
+        fn store(n: StoredNotification) {
+            let seq = self.cache.increment(self.seqKey(n.notifiable), 1);
+            self.cache.put(self.itemKey(n.notifiable, seq), CacheNotificationStore.encode(n), self.ttlSeconds);
+            self.cache.put(self.idKey(n.id), n.notifiable + "\n" + str(seq), self.ttlSeconds);
+            if (self.limit > 0 && seq > self.limit) {
+                // (the one that falls out of the window goes, with its id)
+                let old = self.itemKey(n.notifiable, seq - self.limit);
+                let raw = self.cache.get(old);
+                if (raw != null) {
+                    self.cache.forget(old);
+                    let oldId = CacheNotificationStore.idOf(raw);
+                    if (oldId != "") { self.cache.forget(self.idKey(oldId)); }
+                }
+            }
+        }
+        fn find(id: string) -> StoredNotification? {
+            let at = self.locate(id);
+            if (at == null) { return null; }
+            let raw = self.cache.get(self.itemKey(at[0], Integer.parseOr(at[1], 0)));
+            return raw == null ? null : CacheNotificationStore.decode(at[0], raw);
+        }
+        fn forNotifiable(key: string, unreadOnly: bool = false) -> Array<StoredNotification> {
+            let out = new Array<StoredNotification>();
+            let w = self.window(key);
+            let i = w[1];
+            while (i > w[0]) {
+                let raw = self.cache.get(self.itemKey(key, i));
+                if (raw != null && (!unreadOnly || CacheNotificationStore.isUnreadRaw(raw))) {
+                    let n = CacheNotificationStore.decode(key, raw);
+                    if (n != null) { out.push(n); }
+                }
+                i -= 1;
+            }
+            return out;
+        }
+        fn unreadCount(key: string) -> int {
+            let w = self.window(key);
+            let count = 0;
+            let i = w[1];
+            while (i > w[0]) {
+                let raw = self.cache.get(self.itemKey(key, i));
+                if (raw != null && CacheNotificationStore.isUnreadRaw(raw)) { count += 1; }
+                i -= 1;
+            }
+            return count;
+        }
+        private fn setRead(id: string, at: long) -> bool {
+            let where = self.locate(id);
+            if (where == null) { return false; }
+            let k = self.itemKey(where[0], Integer.parseOr(where[1], 0));
+            let raw = self.cache.get(k);
+            if (raw == null || CacheNotificationStore.isUnreadRaw(raw) == (at == 0)) { return false; }
+            self.cache.put(k, CacheNotificationStore.withReadAt(raw, at), self.ttlSeconds);
+            return true;
+        }
+        fn markAsRead(id: string) -> bool { return self.setRead(id, Time.now()); }
+        fn markAsUnread(id: string) -> bool { return self.setRead(id, 0); }
+        fn markAllAsRead(key: string) -> int {
+            let w = self.window(key);
+            let now = Time.now();
+            let count = 0;
+            let i = w[1];
+            while (i > w[0]) {
+                let k = self.itemKey(key, i);
+                let raw = self.cache.get(k);
+                if (raw != null && CacheNotificationStore.isUnreadRaw(raw)) { self.cache.put(k, CacheNotificationStore.withReadAt(raw, now), self.ttlSeconds); count += 1; }
+                i -= 1;
+            }
+            return count;
+        }
+        fn delete(id: string) -> bool {
+            let at = self.locate(id);
+            if (at == null) { return false; }
+            let gone = self.cache.forget(self.itemKey(at[0], Integer.parseOr(at[1], 0)));
+            self.cache.forget(self.idKey(id));
+            return gone;
+        }
+        fn deleteFor(key: string) -> int {
+            let w = self.window(key);
+            let count = 0;
+            let i = w[1];
+            while (i > w[0]) {
+                let k = self.itemKey(key, i);
+                let raw = self.cache.get(k);
+                if (raw != null) {
+                    self.cache.forget(k);
+                    let id = CacheNotificationStore.idOf(raw);
+                    if (id != "") { self.cache.forget(self.idKey(id)); }
+                    count += 1;
+                }
+                i -= 1;
+            }
+            self.cache.put(self.floorKey(key), str(w[1]), 0);
+            return count;
+        }
+        // (a cache keeps no list of notifiables: expire entries with ttlSeconds, or prune one with pruneFor)
+        fn prune(_seconds: long, _unreadToo: bool = false) -> int { return 0; }
+        fn pruneFor(key: string, seconds: long, unreadToo: bool = false) -> int {
+            let cutoff = Time.now() - seconds;
+            let count = 0;
+            for (n in self.forNotifiable(key)) {
+                if (n.createdAt < cutoff && (unreadToo || n.isRead()) && self.delete(n.id)) { count += 1; }
+            }
+            return count;
+        }
+    }
+
+    // One notifiable's inbox (Laravel's $user->notifications, ->unreadNotifications):
+    //   let inbox = notifications.inbox(user)
+    //   inbox.unread()  inbox.markAsRead()  inbox.unreadCount()
+    class NotificationInbox {
+        public store: NotificationStore
+        public key: string
+        constructor(store: NotificationStore, key: string) { self.store = store; self.key = key; }
+        fn all() -> Array<StoredNotification> { return self.store.forNotifiable(self.key); }
+        fn unread() -> Array<StoredNotification> { return self.store.forNotifiable(self.key, true); }
+        fn read() -> Array<StoredNotification> { return self.store.readFor(self.key); }
+        fn unreadCount() -> int { return self.store.unreadCount(self.key); }
+        // One of theirs (null when it is not, or not there).
+        fn find(id: string) -> StoredNotification? {
+            let n = self.store.find(id);
+            return n != null && n.notifiable == self.key ? n : null;
+        }
+        // Marks all read; how many were unread.
+        fn markAsRead() -> int { return self.store.markAllAsRead(self.key); }
+        // One of theirs: false when it is not theirs (or was already read).
+        fn markOneAsRead(id: string) -> bool { return self.find(id) != null && self.store.markAsRead(id); }
+        fn markOneAsUnread(id: string) -> bool { return self.find(id) != null && self.store.markAsUnread(id); }
+        fn delete(id: string) -> bool { return self.find(id) != null && self.store.delete(id); }
+        fn clear() -> int { return self.store.deleteFor(self.key); }
+    }
+}

@@ -1,0 +1,27 @@
+// facade.grav — Notifications: the app's NotificationSender, reachable from
+// anywhere (the framework sets it; Laravel's Notification facade).
+//   Notifications.send(user, new InvoicePaid(7))
+//   Notifications.route("mail", "ops@x.io").notify(new ServerDown())
+//   Notifications.fake()  …  Notifications.sender().assertSentTo::<InvoicePaid>(user)
+import "std"
+import "notification.grav"
+import "store.grav"
+import "sender.grav"
+
+namespace apogee {
+    class Notifications {
+        private static current: NotificationSender = null
+        static fn use(s: NotificationSender) { Notifications.current = s; }
+        static fn sender() -> NotificationSender {
+            if (Notifications.current == null) { throw new StateError("no notification sender: call Notifications.use(sender) (an Apogee app does)"); }
+            return Notifications.current;
+        }
+        static fn send(n: Notifiable, x: Notification) { Notifications.sender().send(n, x); }
+        static fn sendAll(list: Array<Notifiable>, x: Notification) { Notifications.sender().sendAll(list, x); }
+        static fn sendNow(n: Notifiable, x: Notification, channels: Array<string> = null) { Notifications.sender().sendNow(n, x, channels); }
+        static fn route(channel: string, to: string) -> OnDemandNotifiable { return Notifications.sender().route(channel, to); }
+        static fn inbox(n: Notifiable) -> NotificationInbox { return Notifications.sender().inbox(n); }
+        // Records instead of sending; the assertions are on sender().
+        static fn fake() -> NotificationSender { let s = Notifications.sender(); s.fake(); return s; }
+    }
+}

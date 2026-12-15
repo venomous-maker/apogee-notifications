@@ -1,0 +1,9 @@
+// apogee-notifications: one message to a user (or anyone) over the channels
+// it chooses: mail, database (an in-app inbox), broadcast, log, or your own;
+// now or queued per channel, in the notifiable's language, with events
+// before and after, and a fake for tests.
+import "notification.grav"
+import "store.grav"
+import "sender.grav"
+import "facade.grav"
+import "migrations.grav"

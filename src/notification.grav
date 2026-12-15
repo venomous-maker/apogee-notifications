@@ -1,0 +1,99 @@
+// notification.grav — what a notification is, and who it can reach.
+//
+//   class InvoicePaid extends Notification {
+//       public invoiceId: long = 0
+//       constructor(invoiceId: long = 0) { self.invoiceId = invoiceId }
+//       fn via(n: Notifiable) -> Array<string> { return ["mail", "database", "broadcast"] }
+//       fn toMail(n: Notifiable) -> MailMessage { return new MailMessage().subject("Invoice paid").line("Thanks!").action("View", "https://x.io/i/${self.invoiceId}") }
+//       fn toArray(n: Notifiable) -> HashMap<string, any> { return {"invoice": self.invoiceId} }
+//   }
+import "std"
+import { Mailable, MailMessage } from "apogee-mail"
+import "facade.grav"   // (Notifiable.notify() sends through the app's sender)
+
+namespace apogee {
+
+    // Someone notifications can reach.
+    interface Notifiable {
+        // Where a channel sends: "mail" -> an address, "broadcast" -> a channel
+        // name ("" for the default), your channels what they need.
+        fn routeNotificationFor(channel: string) -> string
+        // Who they are, for stored notifications ("app.User:7").
+        fn notifiableKey() -> string
+        // (Laravel's Notifiable trait, through the app's sender: Notifications.use(sender))
+        fn notify(x: Notification) { Notifications.sender().send(self, x); }
+        fn notifyNow(x: Notification, channels: Array<string> = null) { Notifications.sender().sendNow(self, x, channels); }
+        // Their database inbox: notifications().unread(), .markAsRead(), .unreadCount()...
+        fn notifications() -> NotificationInbox { return Notifications.sender().inbox(self); }
+    }
+
+    // A notifiable whose notifications are written in its own language.
+    interface HasLocalePreference {
+        fn preferredLocale() -> string
+    }
+
+    // What the broadcast channel sends to the browser (its toBroadcast()).
+    class BroadcastMessage {
+        public data: HashMap<string, any>
+        constructor(data: HashMap<string, any> = null) { self.data = data == null ? new HashMap<string, any>() : data; }
+    }
+
+    // The base of every notification (its decorator gives them reflection: they travel on queues).
+    @Notice abstract class Notification {
+        // A stable id: given to each notifiable's copy when it is sent (unless set).
+        public id: string = ""
+        // ── on the queue ───────────────────────────────────────────────────────
+        // Send from a worker instead of now (when the sender has a queue): one
+        // job per notifiable and channel, so a channel that fails is retried alone.
+        public queued: bool = false
+        public queueName: string = ""
+        public connectionName: string = ""
+        public delaySeconds: long = 0
+        // Queue it only once the database transaction it was sent in commits.
+        public waitForCommit: bool = false
+        // The job's attempts and seconds between them (0 / empty: the job's own: 3, [10, 60]).
+        public tries: int = 0
+        public backoff: Array<int> = new Array<int>()
+        // The language it is written in ("" for the notifiable's preference, else the app's).
+        public localeName: string = ""
+
+        // The channels it goes over for this notifiable.
+        fn via(_n: Notifiable) -> Array<string> { return ["mail"]; }
+        fn toMail(_n: Notifiable) -> MailMessage { return null; }
+        // A whole mailable instead of a MailMessage (sent to the notifiable when it names no one).
+        fn toMailable(_n: Notifiable) -> Mailable { return null; }
+        // What the database channel stores (else toArray()).
+        fn toDatabase(n: Notifiable) -> HashMap<string, any> { return self.toArray(n); }
+        // What the broadcast channel sends (null: toArray()).
+        fn toBroadcast(_n: Notifiable) -> BroadcastMessage { return null; }
+        fn toArray(_n: Notifiable) -> HashMap<string, any> { return new HashMap<string, any>(); }
+        // The type stored with it, and broadcast with it ("" for its class name).
+        fn databaseType() -> string { return ""; }
+        fn broadcastType() -> string { return ""; }
+        // Whether to send it at all over `channel` (checked just before, on the worker too).
+        fn shouldSend(_n: Notifiable, _channel: string) -> bool { return true; }
+        // Per channel, when queued: a queue, a connection, a delay in seconds.
+        fn viaQueues() -> HashMap<string, string> { return new HashMap<string, string>(); }
+        fn viaConnections() -> HashMap<string, string> { return new HashMap<string, string>(); }
+        fn withDelay(_n: Notifiable) -> HashMap<string, long> { return new HashMap<string, long>(); }
+
+        // A queued one ran out of tries.
+        fn failed(_e: Exception) {}
+
+        fn onQueue(q: string) -> Notification { self.queued = true; self.queueName = q; return self; }
+        fn onConnection(c: string) -> Notification { self.queued = true; self.connectionName = c; return self; }
+        fn delay(seconds: long) -> Notification { self.queued = true; self.delaySeconds = seconds; return self; }
+        fn afterCommit() -> Notification { self.waitForCommit = true; return self; }
+        fn locale(l: string) -> Notification { self.localeName = l; return self; }
+    }
+
+    // A notifiable with routes given by hand (notifications.route(...)): notifying
+    // someone who is not a user.
+    @Notice class AnonymousNotifiable implements Notifiable {
+        public routes: HashMap<string, string>
+        constructor() { self.routes = new HashMap<string, string>(); }
+        fn route(channel: string, to: string) -> AnonymousNotifiable { self.routes.put(channel, to); return self; }
+        fn routeNotificationFor(channel: string) -> string { return self.routes.getOr(channel, ""); }
+        fn notifiableKey() -> string { return "anonymous"; }
+    }
+}

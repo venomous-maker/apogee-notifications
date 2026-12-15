@@ -1,0 +1,263 @@
+// apogee-notifications' tests: the channels (mail, database, broadcast, log,
+// custom), queueing per channel, events, locale, the stores (memory, cache,
+// SQLite), on-demand routes, after-commit and the fake.
+import "std"
+import "grav-db"
+import "grav-orbit"
+import "grav-cache"
+import "../src/all.grav"
+use apogee.*
+use db.*
+use orbit.*
+use cache.*
+
+@App class User implements Notifiable, HasLocalePreference {
+    public id: long = 0
+    public email: string = ""
+    public lang: string = ""
+    constructor(id: long = 0, email: string = "", lang: string = "") { self.id = id; self.email = email; self.lang = lang }
+    fn routeNotificationFor(channel: string) -> string { return channel == "mail" ? self.email : (channel == "sms" ? "+254700000${self.id}" : "") }
+    fn notifiableKey() -> string { return "User:${self.id}" }
+    fn preferredLocale() -> string { return self.lang }
+}
+class InvoicePaid extends Notification {
+    public amount: long = 0
+    constructor(amount: long = 0) { self.amount = amount }
+    fn via(_n: Notifiable) -> Array<string> { return ["mail", "database", "log", "sms"] }
+    fn toMail(_n: Notifiable) -> MailMessage {
+        return new MailMessage().subject("Payment received").greeting("Hi!").line("We got ${self.amount} KES.").action("View receipt", "https://x.io/r").line("Thanks for your business.").bcc("audit@x.io").tag("billing")
+    }
+    fn toArray(_n: Notifiable) -> HashMap<string, any> { return {"amount": self.amount} }
+}
+class Outbox { static sms: Array<string> = new Array<string>()  static failures: Array<string> = new Array<string>() }
+
+// Per channel: mail on "mail", database on "fast" with no delay, sms delayed.
+class Digest extends Notification {
+    constructor() {}
+    fn via(_n: Notifiable) -> Array<string> { return ["mail", "database", "sms"] }
+    fn toMail(_n: Notifiable) -> MailMessage { return new MailMessage().subject("Digest").line("3 new") }
+    fn viaQueues() -> HashMap<string, string> { return {"mail": "mail", "database": "fast"} }
+    fn withDelay(_n: Notifiable) -> HashMap<string, long> { return {"sms": 60 as long} }
+    fn failed(e: Exception) { Outbox.failures.push(e.message()) }
+}
+class Ping extends Notification {
+    public skipSms: bool = false
+    constructor(skipSms: bool = false) { self.skipSms = skipSms }
+    fn via(_n: Notifiable) -> Array<string> { return ["broadcast", "sms"] }
+    fn toBroadcast(_n: Notifiable) -> BroadcastMessage { return new BroadcastMessage({"text": "hi" as any}) }
+    fn broadcastType() -> string { return "ping" }
+    fn shouldSend(_n: Notifiable, channel: string) -> bool { return !(self.skipSms && channel == "sms") }
+}
+class Receipt extends Mailable {
+    constructor() {}
+    fn build() { self.subject("Your receipt"); self.html("<p>Receipt</p>") }
+}
+class ReceiptNotice extends Notification {
+    constructor() {}
+    fn toMailable(_n: Notifiable) -> Mailable { return new Receipt() }
+}
+
+fn mailer(t: MailTransport) -> Mailer {
+    let c = new Container()
+    let m = new Mailer("test", t, c)
+    m.alwaysFrom = Address.parse("Shop <hello@shop.test>")
+    m.theme.appName = "Shop"
+    m.views = new ViewFactory([Dir.temp()])
+    return m
+}
+fn sender(t: ArrayTransport) -> NotificationSender {
+    let s = new NotificationSender()
+    s.mailer = mailer(t)
+    s.log = fn(_line: string) {}
+    s.extend("sms", fn(n: Notifiable, x: Notification) { Outbox.sms.push(n.routeNotificationFor("sms") + " " + ClassInfo.of(x).simpleName()) })
+    return s
+}
+fn worker() -> WorkerOptions { let o = new WorkerOptions(); o.stopWhenEmpty = true; o.memoryMb = 0; o.sleep = 0.01; return o }
+
+test "channels: mail, database inbox, log, custom; ids; on-demand routes" {
+    let t = new ArrayTransport()
+    let s = sender(t)
+    let logged = new Array<string>()
+    s.log = fn(line: string) { logged.push(line) }
+    Outbox.sms.clear()
+    let ada = new User(1, "ada@x.io")
+    let x = new InvoicePaid(500)
+    s.send(ada, x)
+    assertEq(x.id, "")   // (each notifiable's copy got its own)
+    let mail = t.messages()[0]
+    assertEq("${mail.subject} ${mail.to[0].email} ${mail.bcc[0].email}", "Payment received ada@x.io audit@x.io")
+    assertEq(Str.contains(mail.html, "We got 500 KES.") && Str.contains(mail.html, ">View receipt</a>"), true)
+    let inbox = s.inbox(ada)
+    assertEq("${inbox.all().size()} ${inbox.all()[0].type} ${inbox.all()[0].data["amount"]} ${inbox.unreadCount()}", "1 InvoicePaid 500 1")
+    let id = inbox.all()[0].id
+    assertEq("${inbox.markOneAsRead(id)} ${inbox.unreadCount()} ${inbox.read().size()}", "true 0 1")
+    assertEq("${inbox.markOneAsUnread(id)} ${inbox.unread().size()}", "true 1")
+    assertEq(s.inbox(new User(2, "b@x.io")).markOneAsRead(id), false)   // (not theirs)
+    assertEq("${Str.contains(logged[0], "InvoicePaid to User:1: {\"amount\":500}")} ${Outbox.sms[0]}", "true +2547000001 InvoicePaid")
+    // two notifiables: two ids
+    s.sendAll([ada as Notifiable, new User(2, "b@x.io")], new InvoicePaid(1))
+    assertEq(inbox.all()[0].id != s.inbox(new User(2, "")).all()[0].id, true)
+    // on demand; just some channels
+    s.route("mail", "ops@x.io").notify(new InvoicePaid(9))
+    assertEq(t.messages()[t.messages().size() - 1].to[0].email, "ops@x.io")
+    s.sendNow(ada, new InvoicePaid(2), ["database"])
+    assertEq(inbox.all().size(), 3)
+    // a whole mailable
+    s.sendNow(ada, new ReceiptNotice())
+    assertEq("${t.messages()[t.messages().size() - 1].subject} ${t.messages()[t.messages().size() - 1].to[0].email}", "Your receipt ada@x.io")
+    // an unknown channel
+    let threw = false
+    try { s.sendNow(ada, new InvoicePaid(1), ["fax"]) } catch (e: StateError) { threw = Str.contains(e.message(), "'fax'") }
+    assertEq(threw, true)
+}
+
+test "broadcast channel and shouldSend" {
+    let fake = Broadcast.fake()
+    let s = sender(new ArrayTransport())
+    Outbox.sms.clear()
+    s.sendNow(new User(7, ""), new Ping(true))
+    let b = fake.broadcasted("BroadcastNotificationCreated", "private-User.7")
+    assertEq("${b.size()} ${b[0].payload["text"]} ${b[0].payload["type"]} ${b[0].payload["id"] != ""} ${Outbox.sms.size()}", "1 hi ping true 0")
+}
+
+test "events: sending can stop a channel; sent carries the response; failed" {
+    let s = sender(new ArrayTransport())
+    let ev = new Events()
+    s.events = ev
+    let seen = new Array<string>()
+    ev.listen::<NotificationSending>(fn(e: NotificationSending) { if (e.channel == "log") { e.stop() } })
+    ev.listen::<NotificationSent>(fn(e: NotificationSent) {
+        seen.push(e.channel + ":" + (e.response is StoredNotification ? "stored" : (e.response is SentMessage ? "mail" : "-")))
+    })
+    ev.listen::<NotificationFailed>(fn(e: NotificationFailed) { seen.push("failed:" + e.channel) })
+    s.extend("sms", fn(_n: Notifiable, _x: Notification) { throw new StateError("gateway down") })
+    let threw = false
+    try { s.sendNow(new User(1, "ada@x.io"), new InvoicePaid(1)) } catch (e: StateError) { threw = true }
+    assertEq("${threw} ${Str.join(seen, " ")}", "true mail:mail database:stored failed:sms")
+}
+
+test "locale: the notification's, else the notifiable's, else the sender's" {
+    let dir = Path.combine(Dir.temp(), "apogee-notifications-lang-" + str(Process.pid()))
+    Dir.create(dir)
+    Lang.use(new Translator(dir, "en"))
+    let s = sender(new ArrayTransport())
+    let locales = new Array<string>()
+    s.extend("sms", fn(_n: Notifiable, _x: Notification) { locales.push(Lang.locale()) })
+    s.sendNow(new User(1, "", "sw"), new InvoicePaid(1), ["sms"])
+    s.sendNow(new User(1, "", "sw"), new InvoicePaid(1).locale("fr"), ["sms"])
+    s.sendNow(new User(1, ""), new InvoicePaid(1), ["sms"])
+    s.locale = "de"
+    s.sendNow(new User(1, ""), new InvoicePaid(1), ["sms"])
+    assertEq("${Str.join(locales, " ")} ${Lang.locale()}", "sw fr en de en")
+}
+
+test "queued: a job per channel, on its own queue and delay; failed() hears" {
+    let t = new ArrayTransport()
+    let s = sender(t)
+    Outbox.sms.clear()
+    let c = new Container()
+    let q = new QueueManager(c)
+    q.addConnection("memory", new MemoryQueueDriver())
+    q.defaultConnection = "memory"
+    c.instance::<NotificationSender>(s)
+    s.queueManager = q
+    let ada = new User(1, "ada@x.io")
+    s.send(ada, new Digest().onQueue("notifications"))
+    // (the sms job waits 60 s: size() counts only jobs that are ready)
+    assertEq("${q.size("mail")} ${q.size("fast")} ${q.size("notifications")}", "1 1 0")
+    q.worker().work("memory", ["mail", "fast"], worker())
+    assertEq("${t.messages().size()} ${s.inbox(ada).all().size()} ${Outbox.sms.size()}", "1 1 0")
+    // the delivered copies share the id the job was given
+    assertEq(s.inbox(ada).all()[0].id != "", true)
+    // InvoicePaid queued as a whole: four jobs, all run
+    s.send(ada, new InvoicePaid(7).onQueue("notifications"))
+    q.worker().work("memory", ["notifications"], worker())
+    assertEq("${t.messages().size()} ${s.inbox(ada).all().size()} ${Outbox.sms.size()}", "2 2 1")
+    // a job out of tries tells the notification
+    let job = new SendQueuedNotification()
+    job.notification = new Digest()
+    job.failed(new StateError("smtp down"))
+    assertEq(Outbox.failures[Outbox.failures.size() - 1], "smtp down")
+}
+
+test "afterCommit: queued only when the transaction commits" {
+    let file = Dir.temp() + "/notifications_tx_" + str(Process.pid()) + ".sqlite"
+    new File(file).delete()
+    DB.connect(Sqlite.open(file) as Connection)
+    let s = sender(new ArrayTransport())
+    let c = new Container()
+    let q = new QueueManager(c)
+    q.addConnection("memory", new MemoryQueueDriver())
+    q.defaultConnection = "memory"
+    s.queueManager = q
+    let ada = new User(1, "ada@x.io")
+    DB.transaction(fn() {
+        s.send(ada, new Digest().onQueue("notifications").afterCommit())
+        assertEq(q.size("mail"), 0)
+    })
+    assertEq(q.size("mail"), 1)
+    try { DB.transaction(fn() { s.send(ada, new Digest().onQueue("notifications").afterCommit()); throw new StateError("roll back") }) } catch (e: StateError) { assertEq(e.message(), "roll back") }
+    assertEq(q.size("mail"), 1)
+    new File(file).delete()
+}
+
+fn exercise(store: NotificationStore) -> string {
+    let a = "User:1"
+    for (i in 0..3) { store.store(new StoredNotification("n${i}", "T", a, {"i": i as any}, 1000 + i)) }
+    store.store(new StoredNotification("x", "T", "User:2", new HashMap<string, any>(), 1000))
+    let out = new Array<string>()
+    out.push("${store.forNotifiable(a).size()} ${store.forNotifiable(a)[0].id} ${store.forNotifiable(a)[0].data["i"]} ${store.unreadCount(a)}")
+    out.push("${store.markAsRead("n1")} ${store.markAsRead("n1")} ${store.unreadCount(a)} ${store.readFor(a).size()} ${store.find("n1")?.isRead()}")
+    out.push("${store.markAsUnread("n1")} ${store.markAllAsRead(a)} ${store.unreadCount(a)}")
+    out.push("${store.delete("n0")} ${store.delete("n0")} ${store.find("n0") == null} ${store.forNotifiable(a).size()}")
+    out.push("${store.deleteFor(a)} ${store.forNotifiable(a).size()} ${store.forNotifiable("User:2").size()}")
+    return Str.join(out, " | ")
+}
+const expected: string = "3 n2 2 3 | true false 2 1 true | true 3 0 | true false true 2 | 2 0 1"
+
+test "stores: memory, cache (memory and a capped list), SQLite" {
+    assertEq(exercise(new MemoryNotificationStore()), expected)
+    let capped = new MemoryNotificationStore(2)
+    for (i in 0..5) { capped.store(new StoredNotification("m${i}", "T", "User:9", new HashMap<string, any>(), 2000 + i)) }
+    assertEq("${capped.size()} ${capped.forNotifiable("User:9")[0].id} ${capped.forNotifiable("User:9")[1].id} ${capped.find("m0") == null}", "2 m4 m3 true")
+    let cached = new CacheNotificationStore(new MemoryCacheStore())
+    assertEq(exercise(cached), expected)
+    cached.limit = 2
+    for (i in 0..5) { cached.store(new StoredNotification("c${i}", "T", "User:9", new HashMap<string, any>(), 2000 + i)) }
+    assertEq("${cached.forNotifiable("User:9").size()} ${cached.forNotifiable("User:9")[1].id} ${cached.find("c0") == null}", "2 c3 true")
+    assertEq(cached.pruneFor("User:9", 0, true), 2)
+    let file = Dir.temp() + "/notifications_store_" + str(Process.pid()) + ".sqlite"
+    new File(file).delete()
+    DB.connect(Sqlite.open(file) as Connection)
+    new CreateNotificationsTable().up()
+    let pool = new Pool(1, fn() -> Connection { return Sqlite.open(file) as Connection })
+    let db = new DatabaseNotificationStore(pool)
+    assertEq(exercise(db), expected)
+    db.store(new StoredNotification("old", "T", "User:3", new HashMap<string, any>(), 10))
+    db.markAsRead("old")
+    assertEq("${db.prune(60)} ${db.find("old") == null}", "1 true")
+    new File(file).delete()
+}
+
+test "the facade, notify(), and the fake" {
+    let s = sender(new ArrayTransport())
+    Notifications.use(s)
+    let ada = new User(1, "ada@x.io")
+    ada.notifyNow(new InvoicePaid(5), ["database"])
+    assertEq("${ada.notifications().unreadCount()} ${Notifications.inbox(ada).all()[0].data["amount"]}", "1 5")
+    let f = Notifications.fake()
+    ada.notify(new InvoicePaid(3))
+    Notifications.send(ada, new Ping(true))
+    Notifications.route("mail", "ops@x.io").notify(new InvoicePaid(1))
+    f.assertSentTo::<InvoicePaid>(ada, fn(x: InvoicePaid) -> bool { return x.amount == 3 })
+    f.assertSentToVia::<InvoicePaid>(ada, "sms")
+    f.assertSentToTimes::<InvoicePaid>(ada, 2 - 1)
+    f.assertNotSentTo::<InvoicePaid>(new User(2, "b@x.io"))
+    f.assertNothingSentTo(new User(2, "b@x.io"))
+    f.assertSentOnDemand::<InvoicePaid>("mail", "ops@x.io")
+    f.assertSentTimes::<InvoicePaid>(2)
+    f.assertCount(3)
+    let threw = false
+    try { f.assertSentToVia::<Ping>(ada, "sms") } catch (e: AssertionError) { threw = true }   // (shouldSend said no)
+    assertEq("${threw} ${ada.notifications().unreadCount()}", "true 1")
+}

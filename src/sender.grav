@@ -1,0 +1,354 @@
+// sender.grav — NotificationSender: sends a notification to each notifiable
+// over the channels its via() names, now or on the queue (one job per
+// notifiable and channel), in the notifiable's language, telling listeners
+// before (NotificationSending, which can stop it) and after (NotificationSent,
+// with what the channel answered).
+//
+//   notifications.send(user, new InvoicePaid(7))
+//   notifications.send([ada, bob], new Outage())
+//   notifications.sendNow(user, new InvoicePaid(7), ["database"])     // these channels, not queued
+//   notifications.route("mail", "ops@example.com").notify(new ServerDown())
+//
+// Channels: mail, database, broadcast, log, and yours (extend / extendChannel).
+import "std"
+import { Moment, Text } from "apogee-support"
+import { AssertionError, Job, JobCodec, QueueManager } from "apogee-queue"
+import { Events, StoppableEvent } from "apogee-events"
+import { Mailable, MailException, MailManager, Mailer, MailMessage } from "apogee-mail"
+import { Broadcast } from "apogee-broadcast"
+import { Lang } from "apogee-lang"
+import { DB } from "grav-orbit"
+import "notification.grav"
+import "store.grav"
+use orbit.*
+
+namespace apogee {
+
+    // ── events ──────────────────────────────────────────────────────────────────
+    // About to go over one channel: a listener calls stop() to not send it.
+    class NotificationSending extends StoppableEvent {
+        public notifiable: Notifiable
+        public notification: Notification
+        public channel: string
+        constructor(notifiable: Notifiable, notification: Notification, channel: string) { self.notifiable = notifiable; self.notification = notification; self.channel = channel; }
+    }
+    // Went over one channel; `response` is what the channel answered (the mail's
+    // SentMessage, the StoredNotification, your channel's return value).
+    class NotificationSent {
+        public notifiable: Notifiable
+        public notification: Notification
+        public channel: string
+        public response: any
+        constructor(notifiable: Notifiable, notification: Notification, channel: string, response: any) { self.notifiable = notifiable; self.notification = notification; self.channel = channel; self.response = response; }
+    }
+    // A channel threw (the exception goes on: a queued one is retried).
+    class NotificationFailed {
+        public notifiable: Notifiable
+        public notification: Notification
+        public channel: string
+        public error: string
+        constructor(notifiable: Notifiable, notification: Notification, channel: string, error: string) { self.notifiable = notifiable; self.notification = notification; self.channel = channel; self.error = error; }
+    }
+
+    // A channel of your own (a class: Laravel's custom channels). What send()
+    // returns is NotificationSent's response.
+    interface NotificationChannel {
+        fn send(n: Notifiable, x: Notification) -> any
+    }
+    class ClosureChannel implements NotificationChannel {
+        private body: fn(Notifiable, Notification)
+        constructor(body: fn(Notifiable, Notification)) { self.body = body; }
+        fn send(n: Notifiable, x: Notification) -> any { self.body(n, x); return null; }
+    }
+
+    class NotificationSender {
+        public mailer: Mailer = null
+        // When set, a MailMessage's mailer("name") picks one of these.
+        public mailers: MailManager = null
+        public store: NotificationStore
+        public queueManager: QueueManager = null
+        public events: Events = null
+        // Lines of the log channel (null: standard output).
+        public log: fn(string) = null
+        // The broadcast channel's event name (what Echo's .notification() listens for).
+        public broadcastEvent: string = "BroadcastNotificationCreated"
+        // The language for notifications that name none and whose notifiable has no preference ("" for the app's).
+        public locale: string = ""
+        private channels: HashMap<string, NotificationChannel>
+        private faking: bool = false
+        private recorded: Array<FakedNotification>
+        private lock: Mutex = new Mutex()
+
+        constructor() {
+            self.store = new MemoryNotificationStore();
+            self.channels = new HashMap<string, NotificationChannel>();
+            self.recorded = new Array<FakedNotification>();
+        }
+        // A channel of your own: notifications.extend("sms", fn(n: Notifiable, x: Notification) { … }).
+        fn extend(channel: string, send: fn(Notifiable, Notification)) -> NotificationSender { return self.extendChannel(channel, new ClosureChannel(send)); }
+        fn extendChannel(channel: string, ch: NotificationChannel) -> NotificationSender { self.channels.put(channel, ch); return self; }
+        fn hasChannel(channel: string) -> bool {
+            return channel == "mail" || channel == "database" || channel == "broadcast" || channel == "log" || self.channels.containsKey(channel);
+        }
+        // Someone who is not a user: route("mail", "ops@x.io").route("sms", "+2547…").notify(x).
+        fn route(channel: string, to: string) -> OnDemandNotifiable { return new OnDemandNotifiable(self).route(channel, to); }
+        // A notifiable's database inbox.
+        fn inbox(n: Notifiable) -> NotificationInbox { return new NotificationInbox(self.store, n.notifiableKey()); }
+
+        // Sends it to each (on the queue when it asks and there is one).
+        fn send(n: Notifiable, x: Notification) {
+            if (!x.queued || self.queueManager == null || self.faking) { self.sendNow(n, x); return; }
+            self.queue(n, x);
+        }
+        fn sendAll(list: Array<Notifiable>, x: Notification) { for (n in list) { self.send(n, x); } }
+        // Over every channel (or just `channels`), now, whatever it asks.
+        fn sendNow(n: Notifiable, x: Notification, channels: Array<string> = null) {
+            let given = x.id;
+            // (each notifiable's copy has its own id, unless the notification set one)
+            if (given == "") { x.id = Text.orderedUuid(); }
+            try {
+                let via = channels == null ? x.via(n) : channels;
+                if (self.faking) { self.record(n, x, via); return; }
+                let locale = self.localeFor(n, x);
+                if (locale == "") {
+                    for (ch in via) { self.sendToChannel(n, x, ch); }
+                } else {
+                    let sender = self;
+                    Lang.withLocale(locale, fn() { for (ch in via) { sender.sendToChannel(n, x, ch); } });
+                }
+            } finally { x.id = given; }
+        }
+        fn sendNowAll(list: Array<Notifiable>, x: Notification, channels: Array<string> = null) { for (n in list) { self.sendNow(n, x, channels); } }
+
+        // One job per channel, each on the queue, connection and delay the
+        // notification gives that channel.
+        private fn queue(n: Notifiable, x: Notification) {
+            let id = x.id != "" ? x.id : Text.orderedUuid();
+            let queues = x.viaQueues();
+            let connections = x.viaConnections();
+            let delays = x.withDelay(n);
+            for (ch in x.via(n)) {
+                let job = new SendQueuedNotification();
+                job.notifiable = n;
+                job.notification = x;
+                job.channels = [ch];
+                job.notificationId = id;
+                job.queueName = queues.getOr(ch, x.queueName);
+                job.connectionName = connections.getOr(ch, x.connectionName);
+                job.delaySeconds = delays.getOr(ch, x.delaySeconds);
+                if (x.tries > 0) { job.tries = x.tries; }
+                if (!x.backoff.isEmpty()) { job.backoff = x.backoff; }
+                let encoded = JobCodec.encode(job);   // (as it is now: the notification may change before the transaction commits)
+                let q = self.queueManager;
+                if (x.waitForCommit) {
+                    let queueName = job.queueName;
+                    let connectionName = job.connectionName;
+                    let delay = job.delaySeconds;
+                    DB.afterCommit(fn() {
+                        let later = JobCodec.rebuild(JobCodec.read(encoded));
+                        later.queueName = queueName;
+                        later.connectionName = connectionName;
+                        later.delaySeconds = delay;
+                        q.dispatch(later);
+                    });
+                } else {
+                    q.dispatch(job);
+                }
+            }
+        }
+
+        private fn localeFor(n: Notifiable, x: Notification) -> string {
+            if (x.localeName != "") { return x.localeName; }
+            if (n is HasLocalePreference) {
+                let l = (n as HasLocalePreference).preferredLocale();
+                if (l != "") { return l; }
+            }
+            return self.locale;
+        }
+
+        private fn sendToChannel(n: Notifiable, x: Notification, ch: string) {
+            if (!x.shouldSend(n, ch)) { return; }
+            if (self.events != null) {
+                let sending = self.events.dispatch(new NotificationSending(n, x, ch)) as NotificationSending;
+                if (sending.isStopped()) { return; }
+            }
+            let response: any = null;
+            try {
+                response = self.deliver(ch, n, x);
+            } catch (e: Exception) {
+                if (self.events != null) { self.events.dispatch(new NotificationFailed(n, x, ch, e.message())); }
+                throw e;
+            }
+            if (self.events != null) { self.events.dispatch(new NotificationSent(n, x, ch, response)); }
+        }
+
+        private fn deliver(channel: string, n: Notifiable, x: Notification) -> any {
+            if (channel == "mail") { return self.sendMail(n, x); }
+            if (channel == "database") {
+                let kind = x.databaseType() != "" ? x.databaseType() : ClassInfo.of(x).name;
+                let stored = new StoredNotification(x.id, kind, n.notifiableKey(), x.toDatabase(n), Time.now());
+                self.store.store(stored);
+                return stored;
+            }
+            if (channel == "broadcast") {
+                let msg = x.toBroadcast(n);
+                let data = new HashMap<string, any>();
+                for ((k, v) in (msg != null ? msg.data : x.toArray(n))) { data.put(k, v); }
+                data.put("id", x.id);
+                data.put("type", x.broadcastType() != "" ? x.broadcastType() : ClassInfo.of(x).name);
+                let to = NotificationSender.broadcastChannel(n);
+                Broadcast.send([to], self.broadcastEvent, data);
+                return to;
+            }
+            if (channel == "log") {
+                let line = "[" + Moment.now().toDateTimeString() + "] " + ClassInfo.of(x).name + " to " + n.notifiableKey() + ": " + JobCodec.plainJson(x.toArray(n));
+                if (self.log != null) { self.log(line); } else { println(line); }
+                return line;
+            }
+            let custom = self.channels.getOr(channel, null);
+            if (custom == null) { throw new StateError("no notification channel called '" + channel + "'"); }
+            return custom.send(n, x);
+        }
+
+        // A notifiable's broadcast channel: its route, else "private-" + its key
+        // (':' and '\' as '.': "private-app.User.7").
+        static fn broadcastChannel(n: Notifiable) -> string {
+            let routed = n.routeNotificationFor("broadcast");
+            if (routed != "") { return routed; }
+            return "private-" + Str.replace(Str.replace(n.notifiableKey(), ":", "."), "\\", ".");
+        }
+
+        private fn sendMail(n: Notifiable, x: Notification) -> any {
+            let to = n.routeNotificationFor("mail");
+            let m = x.toMailable(n);
+            if (m == null) {
+                if (to == "") { return null; }
+                let msg = x.toMail(n);
+                if (msg == null) { throw new MailException(ClassInfo.of(x).name + " is sent over mail but has no toMail()"); }
+                let nm = new NotificationMail();
+                nm.message = msg;
+                nm.to(to);
+                for (a in msg.ccList) { nm.cc(a); }
+                for (a in msg.bccList) { nm.bcc(a); }
+                for (a in msg.replyToList) { nm.replyTo(a); }
+                if (msg.fromAddress != "") { nm.from(msg.fromAddress, msg.fromName); }
+                for (t in msg.tagList) { nm.tag(t); }
+                for ((k, v) in msg.metadataMap) { nm.metadata(k, v); }
+                nm.attachmentList.addAll(msg.attachmentList);
+                nm.mailerName = msg.mailerName;
+                m = nm;
+            } else if (m.toList.isEmpty()) {
+                if (to == "") { return null; }
+                m.to(to);
+            }
+            let mailer = self.mailers != null ? self.mailers.mailer(m.mailerName) : self.mailer;
+            if (mailer == null) { throw new MailException("the mail channel needs a mailer"); }
+            if (m is NotificationMail) { (m as NotificationMail).appName = mailer.theme.appName; }
+            return mailer.send(m);
+        }
+
+        // ── testing ────────────────────────────────────────────────────────────
+        // Records instead of sending (queued ones too).
+        fn fake() { self.lock.lock(); self.faking = true; self.recorded = new Array<FakedNotification>(); self.lock.unlock(); }
+        fn isFaking() -> bool { return self.faking; }
+        private fn record(n: Notifiable, x: Notification, via: Array<string>) {
+            let channels = new Array<string>();
+            for (ch in via) { if (x.shouldSend(n, ch)) { channels.push(ch); } }
+            if (channels.isEmpty()) { return; }
+            self.lock.lock();
+            self.recorded.push(new FakedNotification(n, x, channels, x.id));
+            self.lock.unlock();
+        }
+        // What was sent (while faking).
+        fn sent() -> Array<FakedNotification> { self.lock.lock(); let out = self.recorded.copy(); self.lock.unlock(); return out; }
+        fn sentTo<N>(n: Notifiable) -> Array<N> {
+            let out = new Array<N>();
+            for (r in self.sent()) { if (r.type == nameof(N) && r.isFor(n)) { out.push(r.notification as N); } }
+            return out;
+        }
+        fn assertSentTo<N>(n: Notifiable, check: fn(N) -> bool = null) {
+            for (x in self.sentTo::<N>(n)) { if (check == null || check(x)) { return; } }
+            throw new AssertionError("expected a " + nameof(N) + " sent to " + n.notifiableKey());
+        }
+        // Sent to `n` over `channel`.
+        fn assertSentToVia<N>(n: Notifiable, channel: string) {
+            for (r in self.sent()) { if (r.type == nameof(N) && r.isFor(n) && r.channels.contains(channel)) { return; } }
+            throw new AssertionError("expected a " + nameof(N) + " sent to " + n.notifiableKey() + " over " + channel);
+        }
+        fn assertSentToTimes<N>(n: Notifiable, times: int) {
+            let got = self.sentTo::<N>(n).size();
+            if (got != times) { throw new AssertionError("expected " + nameof(N) + " sent to " + n.notifiableKey() + " ${times} time(s), got ${got}"); }
+        }
+        fn assertNotSentTo<N>(n: Notifiable, check: fn(N) -> bool = null) {
+            for (x in self.sentTo::<N>(n)) { if (check == null || check(x)) { throw new AssertionError("expected no " + nameof(N) + " sent to " + n.notifiableKey()); } }
+        }
+        // Sent on demand (route(...).notify) to `to` over `channel`.
+        fn assertSentOnDemand<N>(channel: string = "", to: string = "") {
+            for (r in self.sent()) {
+                if (r.type != nameof(N) || !(r.notifiable is AnonymousNotifiable)) { continue; }
+                if (channel == "" || (r.notifiable as AnonymousNotifiable).routeNotificationFor(channel) == to) { return; }
+            }
+            throw new AssertionError("expected a " + nameof(N) + " sent on demand" + (channel != "" ? " to " + to + " over " + channel : ""));
+        }
+        fn assertSentTimes<N>(times: int) {
+            let got = 0;
+            for (r in self.sent()) { if (r.type == nameof(N)) { got += 1; } }
+            if (got != times) { throw new AssertionError("expected " + nameof(N) + " sent ${times} time(s), got ${got}"); }
+        }
+        fn assertNothingSent() { let got = self.sent().size(); if (got != 0) { throw new AssertionError("expected no notifications; ${got} were sent"); } }
+        fn assertNothingSentTo(n: Notifiable) {
+            for (r in self.sent()) { if (r.isFor(n)) { throw new AssertionError("expected no notifications sent to " + n.notifiableKey() + "; a " + r.type + " was"); } }
+        }
+        fn assertCount(n: int) { let got = self.sent().size(); if (got != n) { throw new AssertionError("expected ${n} notification(s), got ${got}"); } }
+    }
+
+    // A notification the faked sender kept.
+    class FakedNotification {
+        public notifiable: Notifiable
+        public notification: Notification
+        public channels: Array<string>
+        public id: string
+        public type: string
+        constructor(notifiable: Notifiable, notification: Notification, channels: Array<string>, id: string) {
+            self.notifiable = notifiable; self.notification = notification; self.channels = channels; self.id = id; self.type = ClassInfo.of(notification).name;
+        }
+        fn isFor(n: Notifiable) -> bool { return self.notifiable == n || (!(n is AnonymousNotifiable) && self.notifiable.notifiableKey() == n.notifiableKey()); }
+    }
+
+    // route(...) on a sender: routes given by hand, then notify().
+    class OnDemandNotifiable {
+        public notifiable: AnonymousNotifiable
+        private sender: NotificationSender
+        constructor(sender: NotificationSender) { self.sender = sender; self.notifiable = new AnonymousNotifiable(); }
+        fn route(channel: string, to: string) -> OnDemandNotifiable { self.notifiable.route(channel, to); return self; }
+        fn notify(x: Notification) { self.sender.send(self.notifiable, x); }
+        fn notifyNow(x: Notification, channels: Array<string> = null) { self.sender.sendNow(self.notifiable, x, channels); }
+    }
+
+    // A notification's MailMessage as a mailable (the theme renders it).
+    class NotificationMail extends Mailable {
+        public message: MailMessage = null
+        public appName: string = ""
+        constructor() {}
+        fn build() {
+            self.subject(self.message.subjectLine != "" ? self.message.subjectLine : "Notification");
+            self.markdown(self.message.toMarkdown(self.appName));
+        }
+    }
+
+    // One notifiable, the channels to send over (one, when queued by send()).
+    class SendQueuedNotification extends Job {
+        public notifiable: Notifiable = null
+        public notification: Notification = null
+        public channels: Array<string> = new Array<string>()
+        public notificationId: string = ""
+        constructor() { self.tries = 3; self.backoff = [10, 60] }
+        fn displayName() -> string { return self.notification == null ? "SendQueuedNotification" : ClassInfo.of(self.notification).name; }
+        fn handle(sender: NotificationSender) {
+            if (self.notificationId != "") { self.notification.id = self.notificationId; }
+            sender.sendNow(self.notifiable, self.notification, self.channels.isEmpty() ? null : self.channels);
+        }
+        // Out of tries: the notification's failed() hears why.
+        fn failed(e: Exception) { if (self.notification != null) { self.notification.failed(e); } }
+    }
+}

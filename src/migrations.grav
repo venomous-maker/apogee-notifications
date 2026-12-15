@@ -1,0 +1,26 @@
+// migrations.grav — the database channel's table, as a migration for `migrate`
+// (Laravel's notifications:table).
+import "std"
+import { Blueprint, Migration, Schema } from "grav-orbit"
+use orbit.*
+
+namespace apogee {
+    class CreateNotificationsTable extends Migration {
+        public table: string
+        constructor(table: string = "notifications") { self.table = table; }
+        fn name() -> string { return "CreateNotificationsTable"; }
+        fn up() {
+            if (Schema.hasTable(self.table)) { return; }   // (DatabaseNotificationStore.createTable() may have made it)
+            Schema.create(self.table, fn(t: Blueprint) {
+                t.varchar("id", 64).primary();
+                t.varchar("type", 191);
+                t.varchar("notifiable", 191);
+                t.text("data");
+                t.bigInteger("read_at").nullable();
+                t.bigInteger("created_at");
+                t.index(["notifiable", "created_at"]);
+            });
+        }
+        fn down() { Schema.dropIfExists(self.table); }
+    }
+}
