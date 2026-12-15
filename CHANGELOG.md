@@ -6,6 +6,8 @@ which compiler versions it builds with.
 
 ## Unreleased
 
+## 0.1.1 (2026-12-15)
+
 - Dependencies moved to their new releases: apogee-package 0.1.4, apogee-lang 0.2.4, apogee-broadcast 0.2.4.
 
 ## 0.1.0 (2026-12-15)
