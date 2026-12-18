@@ -1,6 +1,6 @@
 # grav.lock: exact commits of the installed dependencies (generated; commit this file)
-apogee-mail = { source = "github.com/venomous-maker/apogee-mail", version = "v0.4.0", commit = "815abb6823f42dfed55911e45be3a460314b13ab" }
-apogee-view = { source = "github.com/venomous-maker/apogee-view", version = "v0.2.2", commit = "cd9538363b63f97c5548ad32e1cd5ccc302ee9d2" }
+apogee-mail = { source = "github.com/venomous-maker/apogee-mail", version = "v0.5.0", commit = "b6b812d27bf1bb1a1609df2cfa99069b07cbd36d" }
+apogee-view = { source = "github.com/venomous-maker/apogee-view", version = "v0.3.0", commit = "52624ba881524f8ca63da3ccff5fd4712d379212" }
 apogee-http = { source = "github.com/venomous-maker/apogee-http", version = "v0.3.1", commit = "c759c20b2969e8f4736b72874a49e3eb33851094" }
 apogee-queue = { source = "github.com/venomous-maker/apogee-queue", version = "v0.4.0", commit = "ea2fe655b0eb3a724898109081dc56d42de86bf5" }
 grav-redis = { source = "github.com/venomous-maker/grav-redis", version = "v0.2.2", commit = "d106c93e198e605d898833211723b70e6b80a8fb" }
@@ -18,6 +18,6 @@ apogee-auth = { source = "github.com/venomous-maker/apogee-auth", version = "v0.
 apogee-session = { source = "github.com/venomous-maker/apogee-session", version = "v0.2.5", commit = "956c041eecd90398df580bf80f5899652a444579" }
 apogee-validation = { source = "github.com/venomous-maker/apogee-validation", version = "v0.3.0", commit = "b03242fe2fe12d6b2af207ed09f3fe014767df1c" }
 grav-cache = { source = "github.com/venomous-maker/grav-cache", version = "v0.2.6", commit = "70b167535c29b789b1698b8db142d4291d017591" }
-grav-db = { source = "github.com/venomous-maker/grav-db", version = "v0.3.0", commit = "0fdef5b47001b15c6be3ad793c77bf6b1a29943d" }
-grav-orbit = { source = "github.com/venomous-maker/grav-orbit", version = "v0.3.4", commit = "c16a50cf52584e723320afd32791e4983e9d68b5" }
+grav-db = { source = "github.com/venomous-maker/grav-db", version = "v0.4.1", commit = "cb99eaace6bf58ba8b378536a20bcd96e6d0dd91" }
+grav-orbit = { source = "github.com/venomous-maker/grav-orbit", version = "v0.4.0", commit = "0f0e0e2265db0ac14b1b8f586d6c06e8018db8a9" }
 grav-logger = { source = "github.com/venomous-maker/grav-logger", version = "v0.2.2", commit = "ce3a6e06e65b5b96a54741139d3b5a5ab83d37b4" }
