@@ -6,6 +6,8 @@ which compiler versions it builds with.
 
 ## Unreleased
 
+## 0.2.0 (2026-12-18)
+
 ### Security
 
 - **Breaking:** the text of a notification's mail (`line()`, `greeting()`, `salutation()`,
