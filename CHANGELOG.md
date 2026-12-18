@@ -6,6 +6,13 @@ which compiler versions it builds with.
 
 ## Unreleased
 
+### Security
+
+- **Breaking:** the text of a notification's mail (`line()`, `greeting()`, `salutation()`,
+  `action()`) is shown as it is, not read as Markdown, HTML or template tags; use
+  `markdown()` for Markdown of your own (apogee-mail 0.5.0).
+- Uses grav-db 0.4.1 and grav-orbit 0.4.0.
+
 ## 0.1.1 (2026-12-15)
 
 - Dependencies moved to their new releases: apogee-package 0.1.4, apogee-lang 0.2.4, apogee-broadcast 0.2.4.
