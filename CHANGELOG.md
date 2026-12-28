@@ -6,6 +6,13 @@ which compiler versions it builds with.
 
 ## Unreleased
 
+Needs grav 1.24.0 or later.
+
+- The channels of `sendNow` can be written out: `sendNow(user, x, "mail", "database")`,
+  and so can those of `route(...).notifyNow(x, ...)`. An array still works.
+- Queueing a notification encodes each job once, not twice (only `afterCommit()` needs
+  the early copy).
+
 ## 0.2.0 (2026-12-18)
 
 ### Security
