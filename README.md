@@ -87,7 +87,7 @@ The response is `any` because each channel answers with its own type.
 let notifications = Notifications.sender()          // or the container's NotificationSender
 notifications.send(user, x)                          // queued when x asks and there is a queue
 notifications.sendAll([ada, bob], x)
-notifications.sendNow(user, x, ["database"])         // now, over just these channels
+notifications.sendNow(user, x, "mail", "database")   // now, over just these channels
 ```
 
 Each notifiable's copy gets its own id unless the notification sets one.

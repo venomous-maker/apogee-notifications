@@ -5,8 +5,8 @@
 // with what the channel answered).
 //
 //   notifications.send(user, new InvoicePaid(7))
-//   notifications.send([ada, bob], new Outage())
-//   notifications.sendNow(user, new InvoicePaid(7), ["database"])     // these channels, not queued
+//   notifications.sendAll([ada, bob], new Outage())
+//   notifications.sendNow(user, new InvoicePaid(7), "database")       // these channels, not queued
 //   notifications.route("mail", "ops@example.com").notify(new ServerDown())
 //
 // Channels: mail, database, broadcast, log, and yours (extend / extendChannel).
@@ -118,6 +118,10 @@ namespace apogee {
                 }
             } finally { x.id = given; }
         }
+        // Over these channels, written out: sendNow(user, x, "mail", "database").
+        fn sendNow(n: Notifiable, x: Notification, channel: string, ...more: string) { self.sendNow(n, x, NotificationSender.channelList(channel, ...more)); }
+        // (a variadic parameter is only lent: the channels in an array)
+        static fn channelList(first: string, ...more: string) -> Array<string> { let out = new Array<string>(); out.push(first); for (c in more) { out.push(c); } return out; }
         fn sendNowAll(list: Array<Notifiable>, x: Notification, channels: Array<string> = null) { for (n in list) { self.sendNow(n, x, channels); } }
 
         // One job per channel, each on the queue, connection and delay the
@@ -138,9 +142,9 @@ namespace apogee {
                 job.delaySeconds = delays.getOr(ch, x.delaySeconds);
                 if (x.tries > 0) { job.tries = x.tries; }
                 if (!x.backoff.isEmpty()) { job.backoff = x.backoff; }
-                let encoded = JobCodec.encode(job);   // (as it is now: the notification may change before the transaction commits)
                 let q = self.queueManager;
                 if (x.waitForCommit) {
+                    let encoded = JobCodec.encode(job);   // (as it is now: the notification may change before the transaction commits)
                     let queueName = job.queueName;
                     let connectionName = job.connectionName;
                     let delay = job.delaySeconds;
@@ -322,6 +326,7 @@ namespace apogee {
         constructor(sender: NotificationSender) { self.sender = sender; self.notifiable = new AnonymousNotifiable(); }
         fn route(channel: string, to: string) -> OnDemandNotifiable { self.notifiable.route(channel, to); return self; }
         fn notify(x: Notification) { self.sender.send(self.notifiable, x); }
+        fn notifyNow(x: Notification, channel: string, ...more: string) { self.sender.sendNow(self.notifiable, x, NotificationSender.channelList(channel, ...more)); }
         fn notifyNow(x: Notification, channels: Array<string> = null) { self.sender.sendNow(self.notifiable, x, channels); }
     }
 

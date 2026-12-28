@@ -102,6 +102,10 @@ test "channels: mail, database inbox, log, custom; ids; on-demand routes" {
     assertEq(t.messages()[t.messages().size() - 1].to[0].email, "ops@x.io")
     s.sendNow(ada, new InvoicePaid(2), ["database"])
     assertEq(inbox.all().size(), 3)
+    let smsBefore = Outbox.sms.size()
+    s.sendNow(ada, new InvoicePaid(2), "database", "sms")
+    s.route("sms", "+2547").notifyNow(new InvoicePaid(2), "sms")
+    assertEq("${inbox.all().size()} ${Outbox.sms.size()}", "4 ${smsBefore + 2}")
     // a whole mailable
     s.sendNow(ada, new ReceiptNotice())
     assertEq("${t.messages()[t.messages().size() - 1].subject} ${t.messages()[t.messages().size() - 1].to[0].email}", "Your receipt ada@x.io")
