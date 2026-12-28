@@ -19,6 +19,7 @@ namespace apogee {
         static fn send(n: Notifiable, x: Notification) { Notifications.sender().send(n, x); }
         static fn sendAll(list: Array<Notifiable>, x: Notification) { Notifications.sender().sendAll(list, x); }
         static fn sendNow(n: Notifiable, x: Notification, channels: Array<string> = null) { Notifications.sender().sendNow(n, x, channels); }
+        static fn sendNow(n: Notifiable, x: Notification, channel: string, ...more: string) { Notifications.sender().sendNow(n, x, NotificationSender.channelList(channel, ...more)); }
         static fn route(channel: string, to: string) -> OnDemandNotifiable { return Notifications.sender().route(channel, to); }
         static fn inbox(n: Notifiable) -> NotificationInbox { return Notifications.sender().inbox(n); }
         // Records instead of sending; the assertions are on sender().
